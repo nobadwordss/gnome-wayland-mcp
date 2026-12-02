@@ -34,6 +34,17 @@ cd gnome-wayland-mcp
 cargo build --locked --release
 ```
 
+### Accessibility packages
+
+In addition to the [desktop runtime packages](../README.md#requirements), install `at-spi2-core` for the optional `accessibility_tree` tool. The server starts the AT-SPI helpers itself; no service needs to be enabled in your login session.
+
+| Distribution | Optional runtime | Additional packages for the GTK accessibility smoke test |
+| --- | --- | --- |
+| Fedora Workstation | `at-spi2-core` | `gtk4 python3-gobject python3-pillow procps-ng` |
+| Ubuntu 26.04 LTS | `at-spi2-core` | `gir1.2-gtk-4.0 python3-gi python3-pil procps` |
+
+To verify a debug build, run `/usr/bin/python3 -B tests/accessibility_smoke.py target/debug/gnome-wayland-mcp`.
+
 ## Connect your MCP client
 
 Use a client that launches local stdio servers and passes image tool results to the model. The examples use the downloaded binary in `~/.local/bin`. For a source build, use the absolute path to `target/release/gnome-wayland-mcp`. For the Codex installer, use the binary path printed by `codex mcp get gnome-wayland-mcp`. The default monitor is 1280 × 800. Pass `--width` and `--height` before the server's `--` to change it.

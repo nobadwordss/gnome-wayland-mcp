@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
+    accessibility::{DEADLINE, Tree, TreeOptions},
     mutter::{Mutter, gesture_error},
     runtime::{Capture, CaptureHealth, GTK_DOUBLE_CLICK_TIME, Process, Program, Runtime, Size},
 };
@@ -230,6 +231,43 @@ impl Server {
         self.state.lock().await.stop().await;
     }
 
+    async fn read_tree(&self, options: TreeOptions) -> Result<CallToolResult> {
+        options.validate()?;
+        let mut tree = Tree::default();
+        let read = async {
+            // Bind this read to one desktop, but don't hold up stop or input
+            // while waiting for an application's D-Bus replies.
+            let registry = {
+                let state = self.state.lock().await;
+                let desktop = state
+                    .desktop
+                    .as_ref()
+                    .context("start the private desktop first")?;
+                desktop
+                    .runtime
+                    .accessibility()
+                    .context("private accessibility unavailable")?
+                    .clone()
+            };
+            registry
+                .read(&options, &mut tree)
+                .await
+                .context("read private accessibility tree")
+        };
+        match self
+            .stopping
+            .run_until_cancelled(tokio::time::timeout(DEADLINE, read))
+            .await
+        {
+            None => bail!("private desktop server is shutting down"),
+            Some(Ok(result)) => result?,
+            Some(Err(_)) => tree.truncate("deadline"),
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string(&tree)?,
+        )]))
+    }
+
     async fn execute(&self, action: Action) -> CallToolResult {
         // A cancelled caller waiting for the lock has done nothing. Once started,
         // the operation owns the lock until its releases and cleanup finish.
@@ -264,7 +302,7 @@ impl Server {
 #[tool_router]
 impl Server {
     #[tool(
-        description = "Start or reuse a private headless GNOME Wayland desktop with one virtual monitor. If a desktop service fails while the app is running, restarting requires an explicit desktop_stop.",
+        description = "Start or reuse a private headless GNOME Wayland desktop with one virtual monitor. If a core desktop service fails while the app is running, restarting requires an explicit desktop_stop.",
         annotations(
             open_world_hint = false,
             destructive_hint = false,
@@ -288,7 +326,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Report the private desktop, application and capture status, including desktop service failures and the app's exit code or signal after termination.",
+        description = "Report the private desktop, application, capture and accessibility status, including desktop service failures and the app's exit code or signal after termination.",
         annotations(open_world_hint = false, read_only_hint = true)
     )]
     async fn desktop_status(&self) -> CallToolResult {
@@ -313,6 +351,19 @@ impl Server {
     )]
     async fn screenshot(&self) -> CallToolResult {
         self.execute(Action::Screenshot).await
+    }
+
+    #[tool(
+        description = "Read roles, names and states from the private desktop's AT-SPI tree. Set include_text to verify widget text; password text is excluded. Returns no coordinates and preserves the screenshot frame_id.",
+        annotations(open_world_hint = false, read_only_hint = true)
+    )]
+    async fn accessibility_tree(
+        &self,
+        Parameters(options): Parameters<TreeOptions>,
+    ) -> CallToolResult {
+        self.read_tree(options).await.unwrap_or_else(|error| {
+            CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))])
+        })
     }
 
     #[tool(
@@ -356,7 +407,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Paste literal UTF-8 text into a focused field using the private clipboard. Verify insertion with a fresh screenshot before pressing Enter or pasting again.",
+        description = "Paste literal UTF-8 text into a focused field using the private clipboard. Verify insertion with accessibility_tree (include_text) or a fresh screenshot before pressing Enter or pasting again.",
         annotations(open_world_hint = false)
     )]
     async fn type_text(&self, Parameters(text): Parameters<Text>) -> CallToolResult {
@@ -374,7 +425,8 @@ impl ServerHandler for Server {
                 "Starting a screenshot, attempting to start a new app process, replacing the capture, or stopping the desktop invalidates the current frame ID. ",
                 "Pointer, key, and paste input consume it before dispatch, even if the attempt fails. ",
                 "Argument validation errors and launch_app on an already-running app preserve the current ID. ",
-                "Verify effects with a fresh screenshot. Only applications in this headless desktop receive input."
+                "Use accessibility_tree to verify widget states or opt in to text with include_text. It returns no coordinates and preserves the frame ID. ",
+                "Use a fresh screenshot for visual effects or pointer targets. Only applications in this headless desktop receive input."
             ))
     }
 }
@@ -557,6 +609,13 @@ impl State {
                 status["error"] = json!(format!("{error:#}"));
             }
             status["application"] = json!(application);
+            status["accessibility"] = match &self.desktop {
+                None => json!({"status": "unavailable", "error": "private desktop is stopped"}),
+                Some(desktop) => match desktop.runtime.check_accessibility().await {
+                    Ok(_) => json!({"status": "ready"}),
+                    Err(error) => json!({"status": "unavailable", "error": format!("{error:#}")}),
+                },
+            };
             status["capture"] = match &self.desktop {
                 None => json!({"status": "stopped"}),
                 Some(_) if state == "failed" => json!({"status": "unavailable"}),
@@ -592,6 +651,7 @@ impl State {
 
     async fn stop(&mut self) {
         if let Some(mut desktop) = self.desktop.take() {
+            desktop.runtime.cancel_tree_reads();
             if let Some(app) = &mut desktop.application {
                 app.stop().await;
             }

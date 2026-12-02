@@ -29,6 +29,7 @@ class Client:
             start_new_session=own_process_group,
             env={**os.environ, "WAYLAND_DISPLAY": "wrong-host-wayland", "WAYLAND_SOCKET": "99999",
                  "DISPLAY": ":999", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent-host-bus",
+                 "AT_SPI_BUS_ADDRESS": "unix:path=/nonexistent-host-accessibility-bus",
                  "PIPEWIRE_RUNTIME_DIR": "/nonexistent-host-pipewire"},
         )
         self.lines = Queue()
@@ -180,7 +181,10 @@ sys.exit(int(reason))
         desktop = client.call("desktop_start")
         assert desktop["status"] == "desktop_running" and "application" not in desktop and "capture" not in desktop
         ready = {"status": "ready"}
-        assert client.call("desktop_status") == {**desktop, "application": not_started, "capture": ready}
+        details = client.call("desktop_status")
+        accessibility = details["accessibility"]
+        assert accessibility == ready or (accessibility["status"] == "unavailable" and accessibility["error"])
+        assert details == {**desktop, "application": not_started, "capture": ready, "accessibility": accessibility}
 
         launched = {**desktop, "status": "application_running", "launched": True}
         for reason, termination in (
@@ -198,7 +202,7 @@ sys.exit(int(reason))
             exited = poll(lambda: client.call("desktop_status"),
                           lambda state: state["application"]["status"] == "exited",
                           f"application termination ({reason})")
-            assert exited == {**desktop, "application": {"status": "exited", **termination}, "capture": ready}, exited
+            assert exited == {**details, "application": {"status": "exited", **termination}}, exited
             assert client.call("desktop_status") == exited
 
         (worker,) = children(client.process.pid)
@@ -242,7 +246,7 @@ sys.exit(int(reason))
              lambda s: s["status"] == "failed" and s["application"] == {"status": "exited", "exit_code": 0},
              "failed desktop with an exited application")
         assert client.call("desktop_start") == desktop
-        assert client.call("desktop_status") == {**desktop, "application": not_started, "capture": ready}
+        assert client.call("desktop_status") == details
     finally:
         client.close()
 
@@ -251,7 +255,7 @@ def exercise(client, report):
     initialize(client)
     tools = client.send("tools/list", {})["tools"]
     assert {tool["name"] for tool in tools} == {
-        "desktop_start", "desktop_status", "desktop_stop", "launch_app", "screenshot",
+        "desktop_start", "desktop_status", "desktop_stop", "launch_app", "screenshot", "accessibility_tree",
         "mouse_move", "mouse_click", "mouse_drag", "mouse_scroll", "press_key", "type_text",
     }
     assert client.call("desktop_status")["status"] == "stopped"

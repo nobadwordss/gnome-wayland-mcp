@@ -2,7 +2,7 @@
 
 ## Ubuntu and Fedora GTK regressions
 
-For release verification, run the GTK, click-delivery, and pointer gesture tests against the same executable on Ubuntu 26.04 and Fedora Workstation. The Ubuntu CI job also runs all three tests on a source build. Run the commands below from the repository root. [Ubuntu CI workflow](../.github/workflows/ubuntu-smoke.yml)
+For release verification, run the GTK, click-delivery, and pointer gesture tests against the same executable on Ubuntu 26.04 and Fedora Workstation. On source builds the Ubuntu CI job also verifies the [private accessibility tree](../README.md#accessibility-tree) with `tests/accessibility_smoke.py` and its [test dependencies](setup.md#accessibility-packages). Run the commands below from the repository root. [Ubuntu CI workflow](../.github/workflows/ubuntu-smoke.yml)
 
 The v0.2.8 Linux x86_64 release executable passed all three tests on Fedora Workstation 45 (Mutter 51.1, PipeWire 1.6.12) and Ubuntu 26.04.1 LTS (Mutter 50.1, PipeWire 1.6.2).
 
