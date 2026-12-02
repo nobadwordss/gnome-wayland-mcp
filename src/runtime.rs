@@ -390,10 +390,11 @@ impl Process {
 
     pub(crate) fn exit_state(&self) -> Result<Option<WaitIdStatus>> {
         // Keep the process-group leader waitable until we have stopped its group.
-        Ok(waitid(
+        waitid(
             WaitId::Pid(self.pid),
             WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-        )?)
+        )
+        .with_context(|| format!("inspect {} process status", self.name))
     }
 
     async fn wait_for_socket(&self, path: &Path) -> Result<()> {

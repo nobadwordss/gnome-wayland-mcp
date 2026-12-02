@@ -76,7 +76,7 @@ class Client:
         text = result["content"][0]["text"]
         if error is not None:
             assert result.get("isError") is True and error in text, (tool, text)
-            return None
+            return text
         assert not result.get("isError"), (tool, text)
         output = json.loads(text)
         if tool == "screenshot":
@@ -220,11 +220,29 @@ sys.exit(int(reason))
             assert status["status"] == "application_running" and status["application"] == {"status": "running"}
             assert status["capture"]["status"] == "unknown" and status["capture"]["error"], status
 
+        app_executable = Path(sys.executable).resolve()
+        app_pid = child_executable(worker, app_executable)
         os.kill(child_executable(worker, "wireplumber"), signal.SIGTERM)
         failed = poll(lambda: client.call("desktop_status"), lambda s: s["status"] == "failed", "desktop service exit")
         assert failed["capture"] == {"status": "unavailable"} and failed["application"] == {"status": "running"}
+        assert "wireplumber" in failed["error"], failed
+        error = client.call("desktop_start", error="desktop_stop")
+        assert "wireplumber" in error and "desktop_start" in error, error
+        assert client.call("desktop_status") == failed
+        assert child_executable(worker, app_executable) == app_pid
         assert client.call("desktop_stop") == {**desktop, "status": "stopped"}
+        assert app_pid not in children(worker)
         assert client.call("desktop_status") == initial
+
+        assert client.call("desktop_start") == desktop
+        request.write_text("0", encoding="utf-8")
+        client.call("launch_app")
+        os.kill(child_executable(worker, "wireplumber"), signal.SIGTERM)
+        poll(lambda: client.call("desktop_status"),
+             lambda s: s["status"] == "failed" and s["application"] == {"status": "exited", "exit_code": 0},
+             "failed desktop with an exited application")
+        assert client.call("desktop_start") == desktop
+        assert client.call("desktop_status") == {**desktop, "application": not_started, "capture": ready}
     finally:
         client.close()
 

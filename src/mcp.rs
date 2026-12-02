@@ -264,7 +264,7 @@ impl Server {
 #[tool_router]
 impl Server {
     #[tool(
-        description = "Start a private headless GNOME Wayland desktop with one virtual monitor.",
+        description = "Start or reuse a private headless GNOME Wayland desktop with one virtual monitor. If a desktop service fails while the app is running, restarting requires an explicit desktop_stop.",
         annotations(
             open_world_hint = false,
             destructive_hint = false,
@@ -288,7 +288,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Report the private desktop, application and capture status, including the app's exit code or signal after termination.",
+        description = "Report the private desktop, application and capture status, including desktop service failures and the app's exit code or signal after termination.",
         annotations(open_world_hint = false, read_only_hint = true)
     )]
     async fn desktop_status(&self) -> CallToolResult {
@@ -388,10 +388,18 @@ impl State {
         let size = self.size;
         match action {
             Action::Start => {
-                if let Some(desktop) = self.desktop.as_mut().filter(|d| d.runtime.check().is_ok()) {
+                if let Some(desktop) = &self.desktop
+                    && let Err(error) = desktop.runtime.check()
+                {
+                    ensure!(
+                        !desktop.app_running()?,
+                        "{error:#}\nThe application is still running. To restart, explicitly call desktop_stop (unsaved work may be lost), then desktop_start."
+                    );
+                    self.stop().await;
+                }
+                if let Some(desktop) = &mut self.desktop {
                     desktop.recover_capture(size, stopping).await?;
                 } else {
-                    self.stop().await;
                     self.desktop = Some(Desktop::start(size, stopping).await?);
                 }
                 Ok(message(self.status(false).await?))
@@ -527,8 +535,12 @@ impl State {
 
     async fn status(&self, detailed: bool) -> Result<Value> {
         let application = self.application_status()?;
+        let service_error = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.runtime.check().err());
         let state = match &self.desktop {
-            Some(desktop) if desktop.runtime.check().is_err() => "failed",
+            Some(_) if service_error.is_some() => "failed",
             Some(_) if matches!(application, ApplicationStatus::Running) => "application_running",
             Some(_) => "desktop_running",
             None => "stopped",
@@ -536,6 +548,9 @@ impl State {
         let mut status = json!({ "status": state, "mode": "headless", "application_configured": self.program.is_some(),
             "width": self.size.width, "height": self.size.height });
         if detailed {
+            if let Some(error) = service_error {
+                status["error"] = json!(format!("{error:#}"));
+            }
             status["application"] = json!(application);
             status["capture"] = match &self.desktop {
                 None => json!({"status": "stopped"}),

@@ -58,7 +58,7 @@ For manual setup, see the [binary download](docs/setup.md#download-the-linux-x86
 
 | Tool | What it does |
 | --- | --- |
-| `desktop_start` | Starts a private Mutter desktop with one virtual monitor. |
+| `desktop_start` | Starts or reuses a private Mutter desktop with one virtual monitor. |
 | `desktop_status` | Reports desktop, application and capture status (see below). |
 | `launch_app` | Starts the configured app if needed. Returns `launched: true` if it started the process or `launched: false` if the app was already running. |
 | `screenshot` | Returns a PNG and its `frame_id`, `width`, and `height`. |
@@ -72,7 +72,7 @@ For manual setup, see the [binary download](docs/setup.md#download-the-linux-x86
 
 `desktop_status` includes an `application` object. Its `status` is `not_configured` when the server has no app command, `not_started` when a configured app has yet to launch in the current session, `running` while the app process is alive, or `exited` when it has terminated. For `exited`, the object includes `exit_code` for a process exit (including `0`) or `signal` for the Linux signal number. A successful relaunch replaces the previous process status, and stopping the desktop resets it. Use a screenshot to verify that a running process has opened its window.
 
-`desktop_status` also reports `capture.status`. A running desktop can have a `ready`, `paused`, or `recovery_needed` capture. A stopped desktop reports `stopped`. If a desktop service has failed, capture is `unavailable`. If the server cannot inspect the capture, it reports `unknown` with an error. Checking status neither starts nor replaces a capture.
+`desktop_status` also reports `capture.status`. A running desktop can have a `ready`, `paused`, or `recovery_needed` capture. A stopped desktop reports `stopped`. If a desktop service has failed, the top-level `status` is `failed`, `error` identifies the service, and capture is `unavailable`. If the server cannot inspect the capture, it reports `unknown` with an error. Checking status neither starts nor replaces a capture.
 
 Screenshot coordinates start at the top-left pixel. Each pointer action requires the current `frame_id`. The server discards that ID when it starts a screenshot, attempts to start a new app process, replaces the capture, or stops the desktop. Pointer, key, and paste input consume the ID before dispatch, even if the attempt fails.
 
@@ -91,6 +91,8 @@ The private desktop owns its Wayland socket, D-Bus, PipeWire, keyboard focus, an
 The runtime uses the installed Mutter executable directly. The private display and input are separate from your regular session. Apps run with the invoking user's OS permissions and can access files and the network as that user.
 
 Each MCP server process keeps at most one private desktop. Repeated `desktop_start` calls reuse a healthy desktop. Separate server processes can each own a desktop, and an idle server keeps its desktop until it receives a stop or shutdown request.
+
+If a desktop service fails, `desktop_start` replaces the failed desktop only when no configured app process is running. While the app is still running, it reports the failed service and leaves the session intact. To restart explicitly, call `desktop_stop` (unsaved work may be lost), then `desktop_start`.
 
 `screenshot` and `desktop_start` can replace a disconnected capture on the same Mutter stream. The first recovered screenshot uses a complete PNG from the new capture. The desktop and app keep running. A paused capture can recover after it resumes. `launch_app` uses the running desktop even while capture needs recovery. If the capture reader has closed, take a new screenshot before sending keys or pasting.
 

@@ -13,6 +13,8 @@ Use the registered `gnome-wayland-mcp` server for this workflow. It controls app
 2. `launch_app` takes no arguments. The server runs the executable and arguments after its own `--` separator. If the app is unclear, inspect the registration with `codex mcp get gnome-wayland-mcp`. For a different app, select an entry configured for it or use a session-level argument override when available. Use a separate browser profile or a fresh instance for applications that can reuse an existing process.
 3. Call `screenshot` and inspect the returned PNG. If the app is still starting, capture again before choosing a target. Use unscaled pixels from the returned image with the top-left corner as `(0, 0)`.
 
+`desktop_start` reuses a healthy desktop. After a desktop service fails, it replaces the desktop if no configured app process is running. If the app is still running, report the service error to the user. Call `desktop_stop` followed by `desktop_start` only if they choose to end the session, since stopping may discard unsaved work.
+
 ## Interact and verify
 
 - Use the latest `frame_id` for each pointer action. Pointer, key, and paste attempts consume the ID before dispatch, even if the attempt fails. Starting another screenshot, attempting to start a new app process, replacing the capture, or stopping the desktop also discards it.
@@ -30,4 +32,4 @@ Call `type_text` with `{"text":"한글 붙여넣기 확인 🌱🙂","paste_shor
 
 ## Finish
 
-Save any requested files to an explicit persistent path. Stop one-off test sessions with `desktop_stop` after capturing the result, then confirm `stopped` with `desktop_status` before exiting Codex. The private app home disappears when its session ends. Each server process reuses its healthy desktop across repeated `desktop_start` calls.
+Save any requested files to an explicit persistent path. Stop one-off test sessions with `desktop_stop` after capturing the result, then confirm `stopped` with `desktop_status` before exiting Codex. The private app home disappears when its session ends.
