@@ -13,6 +13,7 @@ use tokio::{
     sync::Mutex,
     time,
 };
+use tokio_util::sync::CancellationToken;
 use zbus::{
     Connection,
     connection::Builder,
@@ -21,7 +22,7 @@ use zbus::{
     zvariant::{self, OwnedObjectPath, OwnedValue},
 };
 
-use super::{CLIPBOARD, ClipboardApi, DBUS_TIMEOUT, LEGACY_CLIPBOARD, Mutter, TEXT_MIME_TYPES};
+use super::{CLIPBOARD, ClipboardApi, LEGACY_CLIPBOARD, Mutter, TEXT_MIME_TYPES, guarded_input};
 
 const SESSION_PATH: &str = "/org/gnome/Mutter/RemoteDesktop/Session/Test";
 const TEST_TIMEOUT: Duration = Duration::from_millis(250);
@@ -42,6 +43,7 @@ enum Event {
     Write(u32),
     Done(u32, bool, Vec<u8>),
     Disable,
+    Scroll(u32, i32),
 }
 
 type Events = Arc<Mutex<Vec<Event>>>;
@@ -179,10 +181,17 @@ impl FakeClipboard {
     }
 }
 
-struct FakeRemoteSession(Option<FakeClipboard>);
+struct FakeRemoteSession {
+    legacy_clipboard: Option<FakeClipboard>,
+    events: Events,
+}
 
 #[zbus::interface(name = "org.gnome.Mutter.RemoteDesktop.Session")]
 impl FakeRemoteSession {
+    async fn notify_pointer_axis_discrete(&self, axis: u32, steps: i32) {
+        self.events.lock().await.push(Event::Scroll(axis, steps));
+    }
+
     fn notify_keyboard_keycode(&self, _code: u32, _pressed: bool) {}
     fn notify_keyboard_keysym(&self, _keysym: u32, _pressed: bool) {}
 
@@ -217,7 +226,7 @@ impl FakeRemoteSession {
 
 impl FakeRemoteSession {
     fn clipboard(&mut self) -> fdo::Result<&mut FakeClipboard> {
-        self.0
+        self.legacy_clipboard
             .as_mut()
             .ok_or_else(|| fdo::Error::Failed("Unexpected use of the legacy clipboard".into()))
     }
@@ -252,7 +261,8 @@ impl TestBus {
         script: impl IntoIterator<Item = Selection>,
     ) -> Result<Self> {
         let dir = tempfile::tempdir()?;
-        let address = format!("unix:path={}", dir.path().join("bus").display());
+        let path = dir.path().join("bus");
+        let address = format!("unix:path={}", path.display());
         let mut daemon = Command::new("/usr/bin/dbus-daemon")
             .args([
                 "--session",
@@ -264,7 +274,7 @@ impl TestBus {
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .context("start the clipboard test's private dbus-daemon")?;
+            .context("start private test dbus-daemon")?;
         let stdout = daemon.stdout.take().context("private bus stdout")?;
         let mut lines = BufReader::new(stdout).lines();
         time::timeout(Duration::from_secs(3), lines.next_line())
@@ -281,18 +291,22 @@ impl TestBus {
             pending: None,
         };
         let builder = Builder::address(address.as_str())?;
-        let builder = if api == LEGACY_CLIPBOARD {
-            builder.serve_at(SESSION_PATH, FakeRemoteSession(Some(clipboard)))?
+        let (builder, legacy_clipboard) = if api == LEGACY_CLIPBOARD {
+            (builder, Some(clipboard))
         } else {
-            builder
-                .serve_at(SESSION_PATH, FakeRemoteSession(None))?
-                .serve_at(SESSION_PATH, clipboard)?
+            (builder.serve_at(SESSION_PATH, clipboard)?, None)
         };
-        let service = builder.build().await?;
-        let connection = Builder::address(address.as_str())?
-            .method_timeout(DBUS_TIMEOUT)
+        let service = builder
+            .serve_at(
+                SESSION_PATH,
+                FakeRemoteSession {
+                    legacy_clipboard,
+                    events: events.clone(),
+                },
+            )?
             .build()
             .await?;
+        let connection = guarded_input::connect(&path).await?;
         let remote_path = OwnedObjectPath::try_from(SESSION_PATH)?;
         let mutter = Mutter {
             connection,
@@ -350,6 +364,77 @@ impl TestBus {
     async fn events(&self) -> Vec<Event> {
         std::mem::take(&mut *self.events.lock().await)
     }
+}
+
+#[tokio::test]
+async fn capture_loss_before_first_scroll_axis_sends_no_scroll() -> Result<()> {
+    let bus = TestBus::new([]).await?;
+    let link = CancellationToken::new();
+    let error = bus
+        .mutter
+        .scroll(2, -3, &link, || async {
+            // The snapshot saw an active link just before the monitor signaled loss.
+            link.cancel();
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Scroll was not sent");
+    assert!(format!("{error:#}").contains("interrupted before transmission"));
+    assert!(bus.events().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn capture_loss_between_scroll_axes_stops_after_the_first_axis() -> Result<()> {
+    let bus = TestBus::new([]).await?;
+    let link = CancellationToken::new();
+    let error = bus
+        .mutter
+        .scroll(2, -3, &link, || async {
+            // Interrupt after Mutter has acknowledged the vertical axis, just
+            // as the active snapshot for the horizontal axis returns.
+            if !bus.events.lock().await.is_empty() {
+                link.cancel();
+            }
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("The scroll may have been partially delivered. Do not retry it."),
+        "{error:#}"
+    );
+    assert_eq!(bus.events().await, [Event::Scroll(0, -3)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn capture_loss_after_the_only_scroll_axis_reports_possible_delivery() -> Result<()> {
+    let bus = TestBus::new([]).await?;
+    let link = CancellationToken::new();
+    let error = bus
+        .mutter
+        .scroll(2, 0, &link, || async {
+            // The final graph query sees the disconnect before the monitor does.
+            anyhow::ensure!(
+                bus.events.lock().await.is_empty(),
+                "private capture was interrupted"
+            );
+            Ok(())
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("The scroll may have been partially delivered. Do not retry it."),
+        "{error:#}"
+    );
+    assert_eq!(bus.events().await, [Event::Scroll(1, 2)]);
+    Ok(())
 }
 
 #[tokio::test]

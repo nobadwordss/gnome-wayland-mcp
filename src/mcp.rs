@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rmcp::{
     ServerHandler,
@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    mutter::Mutter,
+    mutter::{Mutter, gesture_error},
     runtime::{Capture, CaptureHealth, GTK_DOUBLE_CLICK_TIME, Process, Program, Runtime, Size},
 };
 
@@ -496,17 +496,22 @@ impl State {
                     "scroll requires a nonzero step count from -20 to 20"
                 );
                 let desktop = running_desktop(&mut self.desktop)?;
-                desktop.begin_pointer(&point, size).await?;
-                let result = async {
-                    desktop.move_pointer(point.x, point.y).await?;
-                    desktop
-                        .capture
-                        .require_uninterrupted(&desktop.runtime)
-                        .await?;
-                    desktop.mutter.scroll(horizontal, vertical).await
+                async {
+                    desktop.begin_pointer(&point, size).await?;
+                    desktop.move_pointer(point.x, point.y).await
                 }
-                .await;
-                dispatched(result)
+                .await
+                .context("Scroll was not sent")?;
+                desktop
+                    .mutter
+                    .scroll(
+                        horizontal,
+                        vertical,
+                        desktop.capture.link_interrupted(),
+                        || desktop.capture.require_uninterrupted(&desktop.runtime),
+                    )
+                    .await?;
+                Ok(message(json!({"status":"dispatched"})))
             }
             Action::Key(key) => {
                 let (keysym, modifiers) = key.validate()?;
@@ -774,12 +779,7 @@ impl Desktop {
                     "The drag may have been partially delivered.",
                 ),
             };
-            if started {
-                bail!(
-                    "{uncertain} Do not retry it. Take a new screenshot to check the result.\n{error:#}"
-                );
-            }
-            return Err(error.context(not_sent));
+            return Err(gesture_error(error, started, not_sent, uncertain));
         }
         Ok(message(json!({"status":"dispatched"})))
     }

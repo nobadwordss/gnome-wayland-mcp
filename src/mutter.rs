@@ -205,17 +205,41 @@ impl Mutter {
         release.and(action)
     }
 
-    pub async fn scroll(&self, horizontal: i32, vertical: i32) -> Result<()> {
-        let remote = self.remote().await?;
-        for (axis, steps) in [(0_u32, vertical), (1_u32, horizontal)] {
-            if steps != 0 {
-                remote
-                    .call::<_, _, ()>("NotifyPointerAxisDiscrete", &(axis, steps))
-                    .await
-                    .context("send private scroll")?;
+    pub async fn scroll<F: Future<Output = Result<()>>>(
+        &self,
+        horizontal: i32,
+        vertical: i32,
+        interrupted: &CancellationToken,
+        check_capture: impl Fn() -> F,
+    ) -> Result<()> {
+        let mut any_axis_started = false;
+        let result = async {
+            let remote = self.remote().await?;
+            for (axis, steps) in [(0_u32, vertical), (1_u32, horizontal)] {
+                if steps == 0 {
+                    continue;
+                }
+                check_capture().await?;
+                let (axis_started, reply) = guarded_input::send(
+                    interrupted.cancelled(),
+                    remote.call("NotifyPointerAxisDiscrete", &(axis, steps)),
+                )
+                .await;
+                any_axis_started |= axis_started;
+                reply.context("send private scroll")?;
             }
+            // A successful reply can race with loss of the capture link.
+            check_capture().await
         }
-        Ok(())
+        .await;
+        result.map_err(|error| {
+            gesture_error(
+                error,
+                any_axis_started,
+                "Scroll was not sent",
+                "The scroll may have been partially delivered.",
+            )
+        })
     }
 
     pub async fn key(&self, keysym: u32, modifiers: &[u32]) -> Result<()> {
@@ -367,6 +391,21 @@ impl Drop for Mutter {
         if let Some(ClipboardTask { task, .. }) = self.clipboard_task.take() {
             task.abort();
         }
+    }
+}
+
+pub(crate) fn gesture_error(
+    error: anyhow::Error,
+    started: bool,
+    not_sent: &'static str,
+    uncertain: &str,
+) -> anyhow::Error {
+    if started {
+        anyhow!(
+            "{uncertain} Do not retry it. Take a new screenshot to check the result.\n{error:#}"
+        )
+    } else {
+        error.context(not_sent)
     }
 }
 
