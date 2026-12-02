@@ -4,7 +4,7 @@
 
 For release verification, run the GTK, click-delivery, and pointer gesture tests against the same executable on Ubuntu 26.04 and Fedora Workstation. On source builds the Ubuntu CI job also verifies the [private accessibility tree](../README.md#accessibility-tree) with `tests/accessibility_smoke.py` and its [test dependencies](setup.md#accessibility-packages). Run the commands below from the repository root. [Ubuntu CI workflow](../.github/workflows/ubuntu-smoke.yml)
 
-The v0.2.8 Linux x86_64 release executable passed all three tests on Fedora Workstation 45 (Mutter 51.1, PipeWire 1.6.12) and Ubuntu 26.04.1 LTS (Mutter 50.1, PipeWire 1.6.2).
+The v0.3.0 Linux x86_64 release executable passed all three tests and `tests/accessibility_smoke.py` on Fedora Workstation 45 (Mutter 51.1, PipeWire 1.6.12, at-spi2-core 2.62.2). On Ubuntu 26.04 LTS, the CI job ran the same four tests on a source build of the release commit. The v0.2.8 release executable passed the three earlier tests on Ubuntu 26.04.1 LTS (Mutter 50.1, PipeWire 1.6.2).
 
 `headless_smoke.py` checks the desktop, application and capture status while a session is running, paused or interrupted. It removes the private PipeWire link, immediately sends a click with the previous frame ID, and checks the first recovery PNG and GTK application PID. It repeats the check with the old capture process held open. `click_disconnect.py` disconnects after the last pre-press graph snapshot or after the button press appears on D-Bus. It checks the MCP response, D-Bus events, GTK button counters and the first recovered PNG.
 

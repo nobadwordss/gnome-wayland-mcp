@@ -42,7 +42,7 @@ bash scripts/install-codex.sh -- /usr/bin/firefox --no-remote --new-instance abo
 
 Pass `--` alone to explicitly register a desktop without an app. For the published installer and editor demo, you can also [download the installer](docs/setup.md#download-the-codex-installer).
 
-The installer verifies the archive's SHA-256 checksum and the executable's version, then installs v0.2.8 under `~/.local/share/gnome-wayland-mcp/v0.2.8/`. The installer keeps existing Codex entries. To add another app, register the binary under a second name. [Build and registration commands](docs/setup.md)
+The installer verifies the archive's SHA-256 checksum and the executable's version, then installs v0.3.0 under `~/.local/share/gnome-wayland-mcp/v0.3.0/`. The installer keeps existing Codex entries. To add another app, register the binary under a second name. [Build and registration commands](docs/setup.md)
 
 ## Try it
 
