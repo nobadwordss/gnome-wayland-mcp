@@ -23,6 +23,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+mod atspi;
 mod capture_link;
 use capture_link::CaptureLink;
 
@@ -48,6 +49,7 @@ pub(crate) struct Runtime {
     mutter: Process,
     wireplumber: Process,
     pipewire: Process,
+    atspi: Vec<Process>,
     bus: Process,
     env: PrivateEnv,
     _dir: TempDir,
@@ -80,6 +82,7 @@ impl Runtime {
         )?;
 
         let mut services = Vec::with_capacity(4);
+        let mut atspi = Vec::new();
         let startup = async {
             env.start_service(&mut services, "dbus-daemon", |command| {
                 command
@@ -88,6 +91,19 @@ impl Runtime {
             })?
             .wait_for_socket(&dir.path().join("bus"))
             .await?;
+
+            // Optional, but finish registration before any Wayland client can
+            // trigger service activation on the accessibility bus.
+            let started = time::Instant::now();
+            if let Err(error) = atspi::start(&env, &mut atspi).await {
+                eprintln!("private accessibility unavailable: {error:#}");
+                atspi::stop(&mut atspi).await;
+            } else {
+                eprintln!(
+                    "private AT-SPI ready in {} ms",
+                    started.elapsed().as_millis()
+                );
+            }
 
             env.start_service(&mut services, "pipewire", |command| {
                 command.args(["-c", "private.conf"]);
@@ -122,6 +138,7 @@ impl Runtime {
         if let Err(error) = result {
             // Service ownership stays outside the cancellable future. Reap any
             // children that started before deleting the runtime directory.
+            atspi::stop(&mut atspi).await;
             for process in services.iter_mut().rev() {
                 process.stop().await;
             }
@@ -133,6 +150,7 @@ impl Runtime {
             mutter,
             wireplumber,
             pipewire,
+            atspi,
             bus,
             env,
             _dir: dir,
@@ -244,6 +262,7 @@ impl Runtime {
         self.mutter.stop().await;
         self.wireplumber.stop().await;
         self.pipewire.stop().await;
+        atspi::stop(&mut self.atspi).await;
         self.bus.stop().await;
     }
 }
