@@ -22,7 +22,9 @@ def private_helpers(runtime):
 
 
 def checkbox(tree):
-    return next(node for node in tree["nodes"] if node["name"] == "Verify state" and node["role"] != "label")
+    # GTK can briefly drop or rebuild a node while it changes state, so callers
+    # that poll must treat a missing checkbox as "not yet" rather than failing.
+    return next((node for node in tree["nodes"] if node["name"] == "Verify state" and node["role"] != "label"), None)
 
 
 def exercise(client, report):
@@ -78,7 +80,8 @@ def exercise(client, report):
     assert long_text["truncated"] and editor["text_truncated"] and editor["text"] == (text + "한🌱" * 128)[:256]
 
     client.call("mouse_click", {"point": point(client.call("screenshot"), 490, 260)})
-    poll(lambda: client.call("accessibility_tree"), lambda t: "checked" in checkbox(t)["states"], "checked state")
+    poll(lambda: client.call("accessibility_tree"), lambda t: "checked" in (checkbox(t) or {"states": []})["states"],
+         "checked state")
     print(f"GTK: {len(tree['nodes'])} nodes, exact text {text!r}, password omitted, checkbox false -> true")
 
     registry = helpers["at-spi2-registryd"]
