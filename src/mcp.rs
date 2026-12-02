@@ -296,7 +296,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Launch the application configured on the server command line inside the private desktop.",
+        description = "Launch the application configured on the server command line inside the private desktop. Returns launched: false if it was already running.",
         annotations(
             open_world_hint = false,
             destructive_hint = false,
@@ -369,7 +369,13 @@ impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
-            .with_instructions("Start the private desktop, launch the configured app, and use screenshots to ground pointer input. Every new screenshot, launch, or input invalidates earlier frame IDs. Verify effects with a fresh screenshot. Only applications in this headless desktop receive input.")
+            .with_instructions(concat!(
+                "Start the private desktop, launch the configured app, and use screenshots to ground pointer input. ",
+                "Starting a screenshot, attempting to start a new app process, replacing the capture, or stopping the desktop invalidates the current frame ID. ",
+                "Pointer, key, and paste input consume it before dispatch, even if the attempt fails. ",
+                "Argument validation errors and launch_app on an already-running app preserve the current ID. ",
+                "Verify effects with a fresh screenshot. Only applications in this headless desktop receive input."
+            ))
     }
 }
 
@@ -400,11 +406,14 @@ impl State {
                     anyhow!("configure an application in the server arguments after --")
                 })?;
                 let desktop = running_desktop(&mut self.desktop)?;
-                if !desktop.app_running()? {
+                let launched = !desktop.app_running()?;
+                if launched {
                     desktop.capture.frame_id = None;
                     desktop.application = Some(desktop.runtime.launch(program)?);
                 }
-                Ok(message(self.status(false).await?))
+                let mut status = self.status(false).await?;
+                status["launched"] = json!(launched);
+                Ok(message(status))
             }
             Action::Screenshot => {
                 let desktop = running_desktop(&mut self.desktop)?;
@@ -659,6 +668,7 @@ impl Desktop {
             y: point.y,
         }
         .check(size)?;
+        // Argument errors can be corrected on this frame. A capture or dispatch failure needs a new one.
         self.capture.frame_id = None;
         self.capture.require_uninterrupted(&self.runtime).await
     }

@@ -60,7 +60,7 @@ For manual setup, see the [binary download](docs/setup.md#download-the-linux-x86
 | --- | --- |
 | `desktop_start` | Starts a private Mutter desktop with one virtual monitor. |
 | `desktop_status` | Reports desktop, application and capture status (see below). |
-| `launch_app` | Starts the app specified in the server's arguments. |
+| `launch_app` | Starts the configured app if needed. Returns `launched: true` if it started the process or `launched: false` if the app was already running. |
 | `screenshot` | Returns a PNG and its `frame_id`, `width`, and `height`. |
 | `mouse_move` | Moves the pointer to `{frame_id, x, y}`. |
 | `mouse_click` | Clicks `{point: {frame_id, x, y}, button}`. The button defaults to `left`. Pass `count: 2` for a double-click or omit it for a single click. |
@@ -74,7 +74,11 @@ For manual setup, see the [binary download](docs/setup.md#download-the-linux-x86
 
 `desktop_status` also reports `capture.status`. A running desktop can have a `ready`, `paused`, or `recovery_needed` capture. A stopped desktop reports `stopped`. If a desktop service has failed, capture is `unavailable`. If the server cannot inspect the capture, it reports `unknown` with an error. Checking status neither starts nor replaces a capture.
 
-Screenshot coordinates start at the top-left pixel. Each pointer action uses the current `frame_id`. A new screenshot, app launch, or input invalidates earlier IDs. A `dispatched` response confirms delivery to Mutter. For `type_text`, Mutter also acknowledges a clipboard transfer and can request the text for its own clipboard cache. Use a fresh screenshot to verify that the app inserted the text before pressing Enter or replacing the clipboard with another `type_text` call.
+Screenshot coordinates start at the top-left pixel. Each pointer action requires the current `frame_id`. The server discards that ID when it starts a screenshot, attempts to start a new app process, replaces the capture, or stops the desktop. Pointer, key, and paste input consume the ID before dispatch, even if the attempt fails.
+
+A call rejected for invalid arguments (including a stale or unknown ID or an out-of-range coordinate) leaves the current ID intact. For example, correct an out-of-range point and retry with the same ID. `launch_app` also preserves the ID when it returns `launched: false`.
+
+A `dispatched` response confirms delivery to Mutter. For `type_text`, Mutter also acknowledges a clipboard transfer and can request the text for its own clipboard cache. Use a fresh screenshot to verify that the app inserted the text before pressing Enter or replacing the clipboard with another `type_text` call.
 
 For a word selection, call `mouse_click` with `{"point":{"frame_id":"…","x":320,"y":140},"count":2}`. For a range, call `mouse_drag` with `{"frame_id":"…","start":{"x":320,"y":140},"end":{"x":480,"y":140}}`. Choose two distinct pixels from the same screenshot. A fresh screenshot shows the resulting selection. The [GTK gesture regression](tests/pointer_gestures.py) checks the selected text and button release after a disconnect on Ubuntu and Fedora.
 

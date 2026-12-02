@@ -182,14 +182,14 @@ sys.exit(int(reason))
         ready = {"status": "ready"}
         assert client.call("desktop_status") == {**desktop, "application": not_started, "capture": ready}
 
+        launched = {**desktop, "status": "application_running", "launched": True}
         for reason, termination in (
             ("23", {"exit_code": 23}),
             ("0", {"exit_code": 0}),
             ("term", {"signal": signal.SIGTERM}),
         ):
             request.unlink(missing_ok=True)
-            running = {**desktop, "status": "application_running"}
-            assert client.call("launch_app") == running
+            assert client.call("launch_app") == launched
             assert_running_app(client, "ready")
 
             pending = request.with_suffix(".tmp")
@@ -208,7 +208,7 @@ sys.exit(int(reason))
                     "capture process exit")
         assert down == {**exited, "capture": {"status": "recovery_needed"}}, down
         request.unlink()
-        assert client.call("launch_app") == running
+        assert client.call("launch_app") == launched
         assert_running_app(client, "recovery_needed")
         client.call("press_key", {"key": "a"}, error="private capture stream closed")
         client.call("type_text", {"text": "test"}, error="private capture stream closed")
@@ -240,7 +240,9 @@ def exercise(client, report):
     client.call("screenshot", error="start the private desktop")
     started = client.call("desktop_start")
     assert started["status"] == "desktop_running" and started["mode"] == "headless"
+    before_launch = client.call("screenshot")
     assert client.call("launch_app")["status"] == "application_running"
+    client.call("mouse_move", point(before_launch, 170, 135), error="stale or unknown")
     app = poll(lambda: snapshot(report), lambda state: state.get("ready"), "GTK window mapped")
     runtime = Path(app["runtime"])
     assert runtime.is_dir() and runtime.stat().st_mode & 0o777 == 0o700
@@ -251,8 +253,10 @@ def exercise(client, report):
 
     frame = poll(lambda: client.call("screenshot"), lambda frame: frame["pixel"] == (38, 64, 90), "screenshot contains GTK surface")
     assert (frame["width"], frame["height"]) == (960, 540)
-    client.call("mouse_move", point(frame, 960, 100), error="outside the screenshot")
-    client.call("mouse_move", point(frame, 170, 135))
+    repeat = client.call("launch_app")
+    assert repeat["status"] == "application_running" and repeat["launched"] is False, repeat
+    client.call("mouse_move", point(frame, frame["width"], 135), error="outside the screenshot")
+    assert client.call("mouse_move", point(frame, 170, 135))["status"] == "dispatched"
     poll(lambda: snapshot(report), lambda state: state.get("motion", 0) >= 1, "private mouse movement")
     client.call("mouse_click", {"point": point(frame, 170, 135)}, error="stale or unknown")
     assert snapshot(report)["clicks"] == 0
@@ -464,6 +468,7 @@ def exercise_capture_interruption(client, report):
     still = client.call("screenshot")
     assert original["pixel"] == still["pixel"] == (38, 64, 90)
     assert original["frame_id"] != still["frame_id"]
+    client.call("mouse_click", {"point": point(original, 170, 135)}, error="stale or unknown")
     client.call("mouse_click", {"point": point(still, 170, 135)})
     poll(lambda: snapshot(report), lambda state: state["clicks"] == 2, "click on a static screen")
 
@@ -474,6 +479,7 @@ def exercise_capture_interruption(client, report):
         assert client.call("desktop_start")["status"] == "application_running"
         assert_running_app(client, "paused")
         client.call("mouse_click", {"point": point(frame, 170, 135)}, error="private capture is paused")
+        client.call("mouse_move", point(frame, 170, 135), error="stale or unknown")
         client.call("press_key", {"key": "F7"})
         poll(lambda: snapshot(report), lambda state: state.get("target_replaced"), "GTK replaced the click target")
         result = client.send("tools/call", {"name": "screenshot", "arguments": {}})
