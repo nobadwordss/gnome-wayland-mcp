@@ -23,6 +23,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::accessibility::{NODE_TIMEOUT, Registry};
+
+mod atspi;
 mod capture_link;
 use capture_link::CaptureLink;
 
@@ -48,6 +51,8 @@ pub(crate) struct Runtime {
     mutter: Process,
     wireplumber: Process,
     pipewire: Process,
+    accessibility: Result<Registry>,
+    accessibility_processes: Vec<Process>,
     bus: Process,
     env: PrivateEnv,
     _dir: TempDir,
@@ -80,6 +85,7 @@ impl Runtime {
         )?;
 
         let mut services = Vec::with_capacity(4);
+        let mut accessibility_processes = Vec::with_capacity(2);
         let startup = async {
             env.start_service(&mut services, "dbus-daemon", |command| {
                 command
@@ -88,6 +94,12 @@ impl Runtime {
             })?
             .wait_for_socket(&dir.path().join("bus"))
             .await?;
+
+            let accessibility = atspi::start(&env, &mut accessibility_processes).await;
+            if accessibility.is_err() {
+                stop_processes(&mut accessibility_processes).await;
+                accessibility_processes.clear();
+            }
 
             env.start_service(&mut services, "pipewire", |command| {
                 command.args(["-c", "private.conf"]);
@@ -113,26 +125,34 @@ impl Runtime {
             })?
             .wait_for_socket(&dir.path().join(DISPLAY_NAME))
             .await?;
-            services.iter().try_for_each(Process::check)
+            services.iter().try_for_each(Process::check)?;
+            Ok(accessibility)
         };
         let result = stopping
             .run_until_cancelled(startup)
             .await
             .unwrap_or_else(|| Err(anyhow!("desktop startup cancelled")));
-        if let Err(error) = result {
-            // Service ownership stays outside the cancellable future. Reap any
-            // children that started before deleting the runtime directory.
-            for process in services.iter_mut().rev() {
-                process.stop().await;
+        let accessibility = match result {
+            Ok(accessibility) => accessibility,
+            Err(error) => {
+                // Both groups outlive the cancellable future, even halfway through
+                // AT-SPI startup. Reap in reverse order with the session bus last.
+                if let Some((bus, desktop)) = services.split_first_mut() {
+                    stop_processes(desktop).await;
+                    stop_processes(&mut accessibility_processes).await;
+                    bus.stop().await;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
         let [bus, pipewire, wireplumber, mutter] =
             services.try_into().ok().expect("four started services");
         let runtime = Self {
             mutter,
             wireplumber,
             pipewire,
+            accessibility,
+            accessibility_processes,
             bus,
             env,
             _dir: dir,
@@ -155,8 +175,34 @@ impl Runtime {
         self.mutter.check()
     }
 
+    pub fn accessibility(&self) -> Result<&Registry> {
+        let registry = self.accessibility.as_ref().map_err(|e| anyhow!("{e:#}"))?;
+        self.accessibility_processes
+            .iter()
+            .try_for_each(Process::check)?;
+        ensure!(
+            !registry.connection.is_closed(),
+            "private accessibility bus disconnected"
+        );
+        Ok(registry)
+    }
+
+    pub async fn check_accessibility(&self) -> Result<()> {
+        time::timeout(NODE_TIMEOUT, self.accessibility()?.check_owner())
+            .await
+            .context("private accessibility bus is unresponsive")?
+    }
+
     pub fn launch(&self, program: &Program) -> Result<Process> {
         let mut command = self.env.command(&program.path);
+        if let Ok(registry) = &self.accessibility {
+            command.env("AT_SPI_BUS_ADDRESS", &registry.address);
+        } else {
+            command.env(
+                "AT_SPI_BUS_ADDRESS",
+                format!("unix:path={}/no-a11y-bus", self.env.root.display()),
+            );
+        }
         command
             .args(&program.args)
             .current_dir(&self.env.home)
@@ -240,11 +286,25 @@ impl Runtime {
         Err(error)
     }
 
+    pub fn cancel_tree_reads(&self) {
+        if let Ok(registry) = &self.accessibility {
+            registry.stopped.cancel();
+        }
+    }
+
     pub async fn stop(&mut self) {
+        self.cancel_tree_reads();
         self.mutter.stop().await;
         self.wireplumber.stop().await;
         self.pipewire.stop().await;
+        stop_processes(&mut self.accessibility_processes).await;
         self.bus.stop().await;
+    }
+}
+
+async fn stop_processes(processes: &mut [Process]) {
+    for process in processes.iter_mut().rev() {
+        process.stop().await;
     }
 }
 
@@ -390,10 +450,11 @@ impl Process {
 
     pub(crate) fn exit_state(&self) -> Result<Option<WaitIdStatus>> {
         // Keep the process-group leader waitable until we have stopped its group.
-        Ok(waitid(
+        waitid(
             WaitId::Pid(self.pid),
             WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
-        )?)
+        )
+        .with_context(|| format!("inspect {} process status", self.name))
     }
 
     async fn wait_for_socket(&self, path: &Path) -> Result<()> {

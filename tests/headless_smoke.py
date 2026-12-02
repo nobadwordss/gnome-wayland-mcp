@@ -29,6 +29,7 @@ class Client:
             start_new_session=own_process_group,
             env={**os.environ, "WAYLAND_DISPLAY": "wrong-host-wayland", "WAYLAND_SOCKET": "99999",
                  "DISPLAY": ":999", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent-host-bus",
+                 "AT_SPI_BUS_ADDRESS": "unix:path=/nonexistent-host-accessibility-bus",
                  "PIPEWIRE_RUNTIME_DIR": "/nonexistent-host-pipewire"},
         )
         self.lines = Queue()
@@ -76,7 +77,7 @@ class Client:
         text = result["content"][0]["text"]
         if error is not None:
             assert result.get("isError") is True and error in text, (tool, text)
-            return None
+            return text
         assert not result.get("isError"), (tool, text)
         output = json.loads(text)
         if tool == "screenshot":
@@ -180,16 +181,19 @@ sys.exit(int(reason))
         desktop = client.call("desktop_start")
         assert desktop["status"] == "desktop_running" and "application" not in desktop and "capture" not in desktop
         ready = {"status": "ready"}
-        assert client.call("desktop_status") == {**desktop, "application": not_started, "capture": ready}
+        details = client.call("desktop_status")
+        accessibility = details["accessibility"]
+        assert accessibility == ready or (accessibility["status"] == "unavailable" and accessibility["error"])
+        assert details == {**desktop, "application": not_started, "capture": ready, "accessibility": accessibility}
 
+        launched = {**desktop, "status": "application_running", "launched": True}
         for reason, termination in (
             ("23", {"exit_code": 23}),
             ("0", {"exit_code": 0}),
             ("term", {"signal": signal.SIGTERM}),
         ):
             request.unlink(missing_ok=True)
-            running = {**desktop, "status": "application_running"}
-            assert client.call("launch_app") == running
+            assert client.call("launch_app") == launched
             assert_running_app(client, "ready")
 
             pending = request.with_suffix(".tmp")
@@ -198,7 +202,7 @@ sys.exit(int(reason))
             exited = poll(lambda: client.call("desktop_status"),
                           lambda state: state["application"]["status"] == "exited",
                           f"application termination ({reason})")
-            assert exited == {**desktop, "application": {"status": "exited", **termination}, "capture": ready}, exited
+            assert exited == {**details, "application": {"status": "exited", **termination}}, exited
             assert client.call("desktop_status") == exited
 
         (worker,) = children(client.process.pid)
@@ -208,7 +212,7 @@ sys.exit(int(reason))
                     "capture process exit")
         assert down == {**exited, "capture": {"status": "recovery_needed"}}, down
         request.unlink()
-        assert client.call("launch_app") == running
+        assert client.call("launch_app") == launched
         assert_running_app(client, "recovery_needed")
         client.call("press_key", {"key": "a"}, error="private capture stream closed")
         client.call("type_text", {"text": "test"}, error="private capture stream closed")
@@ -220,11 +224,29 @@ sys.exit(int(reason))
             assert status["status"] == "application_running" and status["application"] == {"status": "running"}
             assert status["capture"]["status"] == "unknown" and status["capture"]["error"], status
 
+        app_executable = Path(sys.executable).resolve()
+        app_pid = child_executable(worker, app_executable)
         os.kill(child_executable(worker, "wireplumber"), signal.SIGTERM)
         failed = poll(lambda: client.call("desktop_status"), lambda s: s["status"] == "failed", "desktop service exit")
         assert failed["capture"] == {"status": "unavailable"} and failed["application"] == {"status": "running"}
+        assert "wireplumber" in failed["error"], failed
+        error = client.call("desktop_start", error="desktop_stop")
+        assert "wireplumber" in error and "desktop_start" in error, error
+        assert client.call("desktop_status") == failed
+        assert child_executable(worker, app_executable) == app_pid
         assert client.call("desktop_stop") == {**desktop, "status": "stopped"}
+        assert app_pid not in children(worker)
         assert client.call("desktop_status") == initial
+
+        assert client.call("desktop_start") == desktop
+        request.write_text("0", encoding="utf-8")
+        client.call("launch_app")
+        os.kill(child_executable(worker, "wireplumber"), signal.SIGTERM)
+        poll(lambda: client.call("desktop_status"),
+             lambda s: s["status"] == "failed" and s["application"] == {"status": "exited", "exit_code": 0},
+             "failed desktop with an exited application")
+        assert client.call("desktop_start") == desktop
+        assert client.call("desktop_status") == details
     finally:
         client.close()
 
@@ -233,14 +255,16 @@ def exercise(client, report):
     initialize(client)
     tools = client.send("tools/list", {})["tools"]
     assert {tool["name"] for tool in tools} == {
-        "desktop_start", "desktop_status", "desktop_stop", "launch_app", "screenshot",
+        "desktop_start", "desktop_status", "desktop_stop", "launch_app", "screenshot", "accessibility_tree",
         "mouse_move", "mouse_click", "mouse_drag", "mouse_scroll", "press_key", "type_text",
     }
     assert client.call("desktop_status")["status"] == "stopped"
     client.call("screenshot", error="start the private desktop")
     started = client.call("desktop_start")
     assert started["status"] == "desktop_running" and started["mode"] == "headless"
+    before_launch = client.call("screenshot")
     assert client.call("launch_app")["status"] == "application_running"
+    client.call("mouse_move", point(before_launch, 170, 135), error="stale or unknown")
     app = poll(lambda: snapshot(report), lambda state: state.get("ready"), "GTK window mapped")
     runtime = Path(app["runtime"])
     assert runtime.is_dir() and runtime.stat().st_mode & 0o777 == 0o700
@@ -251,8 +275,10 @@ def exercise(client, report):
 
     frame = poll(lambda: client.call("screenshot"), lambda frame: frame["pixel"] == (38, 64, 90), "screenshot contains GTK surface")
     assert (frame["width"], frame["height"]) == (960, 540)
-    client.call("mouse_move", point(frame, 960, 100), error="outside the screenshot")
-    client.call("mouse_move", point(frame, 170, 135))
+    repeat = client.call("launch_app")
+    assert repeat["status"] == "application_running" and repeat["launched"] is False, repeat
+    client.call("mouse_move", point(frame, frame["width"], 135), error="outside the screenshot")
+    assert client.call("mouse_move", point(frame, 170, 135))["status"] == "dispatched"
     poll(lambda: snapshot(report), lambda state: state.get("motion", 0) >= 1, "private mouse movement")
     client.call("mouse_click", {"point": point(frame, 170, 135)}, error="stale or unknown")
     assert snapshot(report)["clicks"] == 0
@@ -464,6 +490,7 @@ def exercise_capture_interruption(client, report):
     still = client.call("screenshot")
     assert original["pixel"] == still["pixel"] == (38, 64, 90)
     assert original["frame_id"] != still["frame_id"]
+    client.call("mouse_click", {"point": point(original, 170, 135)}, error="stale or unknown")
     client.call("mouse_click", {"point": point(still, 170, 135)})
     poll(lambda: snapshot(report), lambda state: state["clicks"] == 2, "click on a static screen")
 
@@ -474,6 +501,7 @@ def exercise_capture_interruption(client, report):
         assert client.call("desktop_start")["status"] == "application_running"
         assert_running_app(client, "paused")
         client.call("mouse_click", {"point": point(frame, 170, 135)}, error="private capture is paused")
+        client.call("mouse_move", point(frame, 170, 135), error="stale or unknown")
         client.call("press_key", {"key": "F7"})
         poll(lambda: snapshot(report), lambda state: state.get("target_replaced"), "GTK replaced the click target")
         result = client.send("tools/call", {"name": "screenshot", "arguments": {}})

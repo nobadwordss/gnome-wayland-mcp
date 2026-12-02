@@ -1,3 +1,4 @@
+mod accessibility;
 mod mcp;
 mod mutter;
 mod runtime;

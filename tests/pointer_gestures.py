@@ -133,7 +133,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="gwm-gestures-") as directory:
         report = Path(directory) / "gtk.json"
         client = Client(str(Path(sys.argv[1]).resolve()),
-                        ["/usr/bin/env", "GTK_A11Y=none", sys.executable, fixture, report], sys.stderr)
+                        [sys.executable, fixture, report], sys.stderr)
         try:
             initialize(client)
             client.call("desktop_start")

@@ -1,6 +1,6 @@
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rmcp::{
     ServerHandler,
@@ -19,7 +19,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    mutter::Mutter,
+    accessibility::{DEADLINE, Tree, TreeOptions},
+    mutter::{Mutter, gesture_error},
     runtime::{Capture, CaptureHealth, GTK_DOUBLE_CLICK_TIME, Process, Program, Runtime, Size},
 };
 
@@ -230,6 +231,43 @@ impl Server {
         self.state.lock().await.stop().await;
     }
 
+    async fn read_tree(&self, options: TreeOptions) -> Result<CallToolResult> {
+        options.validate()?;
+        let mut tree = Tree::default();
+        let read = async {
+            // Bind this read to one desktop, but don't hold up stop or input
+            // while waiting for an application's D-Bus replies.
+            let registry = {
+                let state = self.state.lock().await;
+                let desktop = state
+                    .desktop
+                    .as_ref()
+                    .context("start the private desktop first")?;
+                desktop
+                    .runtime
+                    .accessibility()
+                    .context("private accessibility unavailable")?
+                    .clone()
+            };
+            registry
+                .read(&options, &mut tree)
+                .await
+                .context("read private accessibility tree")
+        };
+        match self
+            .stopping
+            .run_until_cancelled(tokio::time::timeout(DEADLINE, read))
+            .await
+        {
+            None => bail!("private desktop server is shutting down"),
+            Some(Ok(result)) => result?,
+            Some(Err(_)) => tree.truncate("deadline"),
+        }
+        Ok(CallToolResult::success(vec![ContentBlock::text(
+            serde_json::to_string(&tree)?,
+        )]))
+    }
+
     async fn execute(&self, action: Action) -> CallToolResult {
         // A cancelled caller waiting for the lock has done nothing. Once started,
         // the operation owns the lock until its releases and cleanup finish.
@@ -264,7 +302,7 @@ impl Server {
 #[tool_router]
 impl Server {
     #[tool(
-        description = "Start a private headless GNOME Wayland desktop with one virtual monitor.",
+        description = "Start or reuse a private headless GNOME Wayland desktop with one virtual monitor. If a core desktop service fails while the app is running, restarting requires an explicit desktop_stop.",
         annotations(
             open_world_hint = false,
             destructive_hint = false,
@@ -288,7 +326,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Report the private desktop, application and capture status, including the app's exit code or signal after termination.",
+        description = "Report the private desktop, application, capture and accessibility status, including desktop service failures and the app's exit code or signal after termination.",
         annotations(open_world_hint = false, read_only_hint = true)
     )]
     async fn desktop_status(&self) -> CallToolResult {
@@ -296,7 +334,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Launch the application configured on the server command line inside the private desktop.",
+        description = "Launch the application configured on the server command line inside the private desktop. Returns launched: false if it was already running.",
         annotations(
             open_world_hint = false,
             destructive_hint = false,
@@ -313,6 +351,19 @@ impl Server {
     )]
     async fn screenshot(&self) -> CallToolResult {
         self.execute(Action::Screenshot).await
+    }
+
+    #[tool(
+        description = "Read roles, names and states from the private desktop's AT-SPI tree. Set include_text to verify widget text; password text is excluded. Returns no coordinates and preserves the screenshot frame_id.",
+        annotations(open_world_hint = false, read_only_hint = true)
+    )]
+    async fn accessibility_tree(
+        &self,
+        Parameters(options): Parameters<TreeOptions>,
+    ) -> CallToolResult {
+        self.read_tree(options).await.unwrap_or_else(|error| {
+            CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))])
+        })
     }
 
     #[tool(
@@ -356,7 +407,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Paste literal UTF-8 text into a focused field using the private clipboard. Verify insertion with a fresh screenshot before pressing Enter or pasting again.",
+        description = "Paste literal UTF-8 text into a focused field using the private clipboard. Verify insertion with accessibility_tree (include_text) or a fresh screenshot before pressing Enter or pasting again.",
         annotations(open_world_hint = false)
     )]
     async fn type_text(&self, Parameters(text): Parameters<Text>) -> CallToolResult {
@@ -369,7 +420,14 @@ impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION")))
-            .with_instructions("Start the private desktop, launch the configured app, and use screenshots to ground pointer input. Every new screenshot, launch, or input invalidates earlier frame IDs. Verify effects with a fresh screenshot. Only applications in this headless desktop receive input.")
+            .with_instructions(concat!(
+                "Start the private desktop, launch the configured app, and use screenshots to ground pointer input. ",
+                "Starting a screenshot, attempting to start a new app process, replacing the capture, or stopping the desktop invalidates the current frame ID. ",
+                "Pointer, key, and paste input consume it before dispatch, even if the attempt fails. ",
+                "Argument validation errors and launch_app on an already-running app preserve the current ID. ",
+                "Use accessibility_tree to verify widget states or opt in to text with include_text. It returns no coordinates and preserves the frame ID. ",
+                "Use a fresh screenshot for visual effects or pointer targets. Only applications in this headless desktop receive input."
+            ))
     }
 }
 
@@ -382,10 +440,18 @@ impl State {
         let size = self.size;
         match action {
             Action::Start => {
-                if let Some(desktop) = self.desktop.as_mut().filter(|d| d.runtime.check().is_ok()) {
+                if let Some(desktop) = &self.desktop
+                    && let Err(error) = desktop.runtime.check()
+                {
+                    ensure!(
+                        !desktop.app_running()?,
+                        "{error:#}\nThe application is still running. To restart, explicitly call desktop_stop (unsaved work may be lost), then desktop_start."
+                    );
+                    self.stop().await;
+                }
+                if let Some(desktop) = &mut self.desktop {
                     desktop.recover_capture(size, stopping).await?;
                 } else {
-                    self.stop().await;
                     self.desktop = Some(Desktop::start(size, stopping).await?);
                 }
                 Ok(message(self.status(false).await?))
@@ -400,11 +466,14 @@ impl State {
                     anyhow!("configure an application in the server arguments after --")
                 })?;
                 let desktop = running_desktop(&mut self.desktop)?;
-                if !desktop.app_running()? {
+                let launched = !desktop.app_running()?;
+                if launched {
                     desktop.capture.frame_id = None;
                     desktop.application = Some(desktop.runtime.launch(program)?);
                 }
-                Ok(message(self.status(false).await?))
+                let mut status = self.status(false).await?;
+                status["launched"] = json!(launched);
+                Ok(message(status))
             }
             Action::Screenshot => {
                 let desktop = running_desktop(&mut self.desktop)?;
@@ -479,17 +548,22 @@ impl State {
                     "scroll requires a nonzero step count from -20 to 20"
                 );
                 let desktop = running_desktop(&mut self.desktop)?;
-                desktop.begin_pointer(&point, size).await?;
-                let result = async {
-                    desktop.move_pointer(point.x, point.y).await?;
-                    desktop
-                        .capture
-                        .require_uninterrupted(&desktop.runtime)
-                        .await?;
-                    desktop.mutter.scroll(horizontal, vertical).await
+                async {
+                    desktop.begin_pointer(&point, size).await?;
+                    desktop.move_pointer(point.x, point.y).await
                 }
-                .await;
-                dispatched(result)
+                .await
+                .context("Scroll was not sent")?;
+                desktop
+                    .mutter
+                    .scroll(
+                        horizontal,
+                        vertical,
+                        desktop.capture.link_interrupted(),
+                        || desktop.capture.require_uninterrupted(&desktop.runtime),
+                    )
+                    .await?;
+                Ok(message(json!({"status":"dispatched"})))
             }
             Action::Key(key) => {
                 let (keysym, modifiers) = key.validate()?;
@@ -518,8 +592,12 @@ impl State {
 
     async fn status(&self, detailed: bool) -> Result<Value> {
         let application = self.application_status()?;
+        let service_error = self
+            .desktop
+            .as_ref()
+            .and_then(|desktop| desktop.runtime.check().err());
         let state = match &self.desktop {
-            Some(desktop) if desktop.runtime.check().is_err() => "failed",
+            Some(_) if service_error.is_some() => "failed",
             Some(_) if matches!(application, ApplicationStatus::Running) => "application_running",
             Some(_) => "desktop_running",
             None => "stopped",
@@ -527,7 +605,17 @@ impl State {
         let mut status = json!({ "status": state, "mode": "headless", "application_configured": self.program.is_some(),
             "width": self.size.width, "height": self.size.height });
         if detailed {
+            if let Some(error) = service_error {
+                status["error"] = json!(format!("{error:#}"));
+            }
             status["application"] = json!(application);
+            status["accessibility"] = match &self.desktop {
+                None => json!({"status": "unavailable", "error": "private desktop is stopped"}),
+                Some(desktop) => match desktop.runtime.check_accessibility().await {
+                    Ok(_) => json!({"status": "ready"}),
+                    Err(error) => json!({"status": "unavailable", "error": format!("{error:#}")}),
+                },
+            };
             status["capture"] = match &self.desktop {
                 None => json!({"status": "stopped"}),
                 Some(_) if state == "failed" => json!({"status": "unavailable"}),
@@ -563,6 +651,7 @@ impl State {
 
     async fn stop(&mut self) {
         if let Some(mut desktop) = self.desktop.take() {
+            desktop.runtime.cancel_tree_reads();
             if let Some(app) = &mut desktop.application {
                 app.stop().await;
             }
@@ -659,6 +748,7 @@ impl Desktop {
             y: point.y,
         }
         .check(size)?;
+        // Argument errors can be corrected on this frame. A capture or dispatch failure needs a new one.
         self.capture.frame_id = None;
         self.capture.require_uninterrupted(&self.runtime).await
     }
@@ -749,12 +839,7 @@ impl Desktop {
                     "The drag may have been partially delivered.",
                 ),
             };
-            if started {
-                bail!(
-                    "{uncertain} Do not retry it. Take a new screenshot to check the result.\n{error:#}"
-                );
-            }
-            return Err(error.context(not_sent));
+            return Err(gesture_error(error, started, not_sent, uncertain));
         }
         Ok(message(json!({"status":"dispatched"})))
     }

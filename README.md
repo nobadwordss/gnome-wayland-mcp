@@ -16,7 +16,7 @@ Use a Linux host with Mutter, D-Bus, PipeWire (including `pw-dump`), WirePlumber
 
 ```sh
 sudo dnf install mutter dbus-daemon pipewire pipewire-utils wireplumber gstreamer1 \
-  pipewire-gstreamer gstreamer1-plugins-base gstreamer1-plugins-good
+  pipewire-gstreamer gstreamer1-plugins-base gstreamer1-plugins-good at-spi2-core
 ```
 
 On Ubuntu 26.04 LTS, install the distribution packages below. Mutter is available in Ubuntu's Universe repository.
@@ -25,10 +25,10 @@ On Ubuntu 26.04 LTS, install the distribution packages below. Mutter is availabl
 sudo apt update
 sudo apt install curl mutter dbus-daemon pipewire pipewire-bin wireplumber libgl1-mesa-dri \
   gstreamer1.0-tools gstreamer1.0-pipewire gstreamer1.0-plugins-base \
-  gstreamer1.0-plugins-good
+  gstreamer1.0-plugins-good at-spi2-core
 ```
 
-The editor demo uses the optional `gnome-text-editor` package. You can use another native Wayland app. Ubuntu 24.04 LTS ships WirePlumber 0.4, below the required version.
+`at-spi2-core` is optional and enables the [accessibility tree](#accessibility-tree) in source builds. The editor demo uses the optional `gnome-text-editor` package. You can use another native Wayland app. Ubuntu 24.04 LTS ships WirePlumber 0.4, below the required version.
 
 ### Install for Codex
 
@@ -58,10 +58,11 @@ For manual setup, see the [binary download](docs/setup.md#download-the-linux-x86
 
 | Tool | What it does |
 | --- | --- |
-| `desktop_start` | Starts a private Mutter desktop with one virtual monitor. |
-| `desktop_status` | Reports desktop, application and capture status (see below). |
-| `launch_app` | Starts the app specified in the server's arguments. |
+| `desktop_start` | Starts or reuses a private Mutter desktop with one virtual monitor. |
+| `desktop_status` | Reports desktop, application, capture and accessibility status (see below). |
+| `launch_app` | Starts the configured app if needed. Returns `launched: true` if it started the process or `launched: false` if the app was already running. |
 | `screenshot` | Returns a PNG and its `frame_id`, `width`, and `height`. |
+| `accessibility_tree` | Reads widget roles, names and states. Pass `{"include_text":true}` to also read widget text. |
 | `mouse_move` | Moves the pointer to `{frame_id, x, y}`. |
 | `mouse_click` | Clicks `{point: {frame_id, x, y}, button}`. The button defaults to `left`. Pass `count: 2` for a double-click or omit it for a single click. |
 | `mouse_drag` | Drags from `start` to `end` in a straight line using one `frame_id`. Both endpoints use screenshot pixels. The optional `button` defaults to `left`. |
@@ -72,13 +73,25 @@ For manual setup, see the [binary download](docs/setup.md#download-the-linux-x86
 
 `desktop_status` includes an `application` object. Its `status` is `not_configured` when the server has no app command, `not_started` when a configured app has yet to launch in the current session, `running` while the app process is alive, or `exited` when it has terminated. For `exited`, the object includes `exit_code` for a process exit (including `0`) or `signal` for the Linux signal number. A successful relaunch replaces the previous process status, and stopping the desktop resets it. Use a screenshot to verify that a running process has opened its window.
 
-`desktop_status` also reports `capture.status`. A running desktop can have a `ready`, `paused`, or `recovery_needed` capture. A stopped desktop reports `stopped`. If a desktop service has failed, capture is `unavailable`. If the server cannot inspect the capture, it reports `unknown` with an error. Checking status neither starts nor replaces a capture.
+`desktop_status` also reports `capture.status`. A running desktop can have a `ready`, `paused`, or `recovery_needed` capture. A stopped desktop reports `stopped`. If a core desktop service has failed, the top-level `status` is `failed`, `error` identifies the service, and capture is `unavailable`. If the server cannot inspect the capture, it reports `unknown` with an error. Checking status neither starts nor replaces a capture.
 
-Screenshot coordinates start at the top-left pixel. Each pointer action uses the current `frame_id`. A new screenshot, app launch, or input invalidates earlier IDs. A `dispatched` response confirms delivery to Mutter. For `type_text`, Mutter also acknowledges a clipboard transfer and can request the text for its own clipboard cache. Use a fresh screenshot to verify that the app inserted the text before pressing Enter or replacing the clipboard with another `type_text` call.
+Screenshot coordinates start at the top-left pixel. Each pointer action requires the current `frame_id`. The server discards that ID when it starts a screenshot, attempts to start a new app process, replaces the capture, or stops the desktop. Pointer, key, and paste input consume the ID before dispatch, even if the attempt fails.
+
+A call rejected for invalid arguments (including a stale or unknown ID or an out-of-range coordinate) leaves the current ID intact. For example, correct an out-of-range point and retry with the same ID. `launch_app` also preserves the ID when it returns `launched: false`.
+
+A `dispatched` response confirms delivery to Mutter. For `type_text`, Mutter also acknowledges a clipboard transfer and can request the text for its own clipboard cache. Use `accessibility_tree` with `include_text` or a fresh screenshot to verify insertion before pressing Enter or replacing the clipboard with another `type_text` call.
 
 For a word selection, call `mouse_click` with `{"point":{"frame_id":"…","x":320,"y":140},"count":2}`. For a range, call `mouse_drag` with `{"frame_id":"…","start":{"x":320,"y":140},"end":{"x":480,"y":140}}`. Choose two distinct pixels from the same screenshot. A fresh screenshot shows the resulting selection. The [GTK gesture regression](tests/pointer_gestures.py) checks the selected text and button release after a disconnect on Ubuntu and Fedora.
 
 Pass `{"text":"Hello","paste_shortcut":"ctrl_shift_v"}` for apps whose paste shortcut is Ctrl+Shift+V. Omit `paste_shortcut`, pass `null`, or pass `"ctrl_v"` to use Ctrl+V.
+
+### Accessibility tree
+
+`accessibility_tree` reads apps registered on this desktop's private AT-SPI bus. Each node has a response-local `id`, `parent`, `depth`, `role`, accessible `name` and `states` such as `focused` or `checked`. Names can include labels and window titles. Reading text contents requires `include_text: true`; the tool never requests text from fields marked as passwords. A tree read preserves the current `frame_id`. It has no coordinates: use screenshot pixels for pointer input.
+
+`max_nodes` defaults to 256 (range 1–1024) and `max_depth` to 32 (range 0–64, with apps at depth 0). A read is limited to 2 seconds, 64 KiB of JSON and 256 characters of text per node. If a limit cuts the result, it includes `truncated: true` and a `reason`; shortened text also has `text_truncated: true`. `skipped` counts failed widget reads, for example when a window closes during traversal.
+
+`desktop_status` reports `accessibility.status` as `ready`, or `unavailable` with an error. Screenshots and input still work if AT-SPI is missing or stops. Apps that do not publish an accessibility tree can still be inspected visually. For Electron, pass `--force-renderer-accessibility` alongside `--ozone-platform=wayland`; Electron's AT-SPI output is untested.
 
 ## Session behavior
 
@@ -88,9 +101,11 @@ The runtime uses the installed Mutter executable directly. The private display a
 
 Each MCP server process keeps at most one private desktop. Repeated `desktop_start` calls reuse a healthy desktop. Separate server processes can each own a desktop, and an idle server keeps its desktop until it receives a stop or shutdown request.
 
+If a core desktop service fails, `desktop_start` replaces the failed desktop only when no configured app process is running. While the app is still running, it reports the failed service and leaves the session intact. To restart explicitly, call `desktop_stop` (unsaved work may be lost), then `desktop_start`.
+
 `screenshot` and `desktop_start` can replace a disconnected capture on the same Mutter stream. The first recovered screenshot uses a complete PNG from the new capture. The desktop and app keep running. A paused capture can recover after it resumes. `launch_app` uses the running desktop even while capture needs recovery. If the capture reader has closed, take a new screenshot before sending keys or pasting.
 
-The server checks the original capture link's serial and active state before issuing a `frame_id` or pressing a button. It watches that link with `pw-dump --monitor`. If it detects capture loss before the first press starts, it rejects the gesture. If it detects loss after a press may have reached Mutter, it stops the remaining gesture, attempts the matching release and reports possible delivery. If a gesture reports possible delivery, inspect a fresh screenshot before taking further action.
+The server checks the original capture link's serial and active state before issuing a `frame_id`, pressing a button, or sending each axis of a scroll. It also watches that link with `pw-dump --monitor`. If it detects capture loss before the first button press or scroll event starts transmission, it rejects the gesture. If it detects loss after transmission starts, it skips the remaining gesture steps, attempts to release any pressed button, and reports possible delivery. In that case, inspect a fresh screenshot before taking further action.
 
 Starting with v0.2.8, an explicit double-click starts a new click sequence. If the same button was used recently, the server waits out the remainder of the private GTK 4 desktop's 400 ms recognition interval before the first press. Once the first press starts, the server allows up to 200 ms to start the second.
 

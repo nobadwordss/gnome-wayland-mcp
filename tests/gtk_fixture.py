@@ -1,10 +1,10 @@
 """A real Wayland client for the opt-in MCP smoke test."""
 
+import argparse
 import json
 import os
 from pathlib import Path
 import signal
-import sys
 
 import gi
 
@@ -12,8 +12,13 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, GLib, Gtk
 
-report = Path(sys.argv[1])
-window_gate = Path(sys.argv[2]) if len(sys.argv) > 2 else None
+parser = argparse.ArgumentParser()
+parser.add_argument("report", type=Path)
+parser.add_argument("window_gate", type=Path, nargs="?")
+parser.add_argument("--accessibility", action="store_true", help="show the checkbox and password test controls")
+args = parser.parse_args()
+report = args.report
+window_gate = args.window_gate
 state = {
     "pid": os.getpid(),
     "runtime": os.environ["XDG_RUNTIME_DIR"],
@@ -177,6 +182,15 @@ def activate(app):
     keys.connect("key-pressed", key_pressed)
     editor.add_controller(keys)
     stage.put(editor, 450, 110)
+
+    if args.accessibility:
+        checkbox = Gtk.CheckButton(label="Verify state")
+        checkbox.set_size_request(160, 40)
+        stage.put(checkbox, 450, 240)
+        password = Gtk.PasswordEntry()
+        password.update_property([Gtk.AccessibleProperty.LABEL], ["Fixture password"])
+        password.set_text("private-password-fixture")
+        stage.put(password, 450, 310)
 
     scroller = Gtk.ScrolledWindow()
     scroller.set_size_request(320, 225)
